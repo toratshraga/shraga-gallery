@@ -6,8 +6,12 @@ import AutocompleteSearch from '@/components/AutocompleteSearch';
 import Lightbox from '@/components/Lightbox';
 import MultiSearchModal from '@/components/MultiSearchModal';
 import { useRouter } from 'next/navigation';
+import Image from 'next/image';
+
+const PAGE_SIZE = 48;
 
 interface Photo {
+  id?: number;
   storage_path: string;
   event_name: string;
   student_ids: number[];
@@ -33,7 +37,10 @@ export default function GalleryPage({ searchParams }: Props) {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [events, setEvents] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
-  const [visibleCount, setVisibleCount] = useState(50);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const requestId = useRef(0);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
   const [isMatchMakerOpen, setIsMatchMakerOpen] = useState(false);
   const [parentStudentName, setParentStudentName] = useState<string>('');
@@ -59,30 +66,65 @@ export default function GalleryPage({ searchParams }: Props) {
     getEventNames();
   }, []);
 
+  const buildQuery = (from: number, withCount: boolean) => {
+    let query = supabase
+      .from('gallery_display_view')
+      .select('*', withCount ? { count: 'exact' } : undefined)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(from, from + PAGE_SIZE - 1);
+    if (studentIds.length > 0) query = query.contains('student_ids', studentIds);
+    if (rabbiIds.length > 0) query = query.contains('rabbi_ids', rabbiIds);
+    if (currentEvent) query = query.eq('event_name', currentEvent);
+    return query;
+  };
+
+  // First page (and a fresh start whenever the filters change)
   useEffect(() => {
-    async function getPhotos() {
+    const myRequest = ++requestId.current;
+    async function getFirstPage() {
       setLoading(true);
-      let query = supabase.from('gallery_display_view').select('*').order('created_at', { ascending: false });
-      if (studentIds.length > 0) query = query.contains('student_ids', studentIds);
-      if (rabbiIds.length > 0) query = query.contains('rabbi_ids', rabbiIds);
-      if (currentEvent) query = query.eq('event_name', currentEvent);
-      const { data, error } = await query;
-      if (!error) setPhotos(data || []);
+      setPhotos([]);
+      setHasMore(false);
+      const { data, error, count } = await buildQuery(0, true);
+      if (myRequest !== requestId.current) return; // a newer filter was chosen
+      if (!error) {
+        const rows = (data as Photo[]) || [];
+        setPhotos(rows);
+        setTotalCount(count ?? rows.length);
+        setHasMore(rows.length === PAGE_SIZE && (count == null || rows.length < count));
+      }
       setLoading(false);
     }
-    getPhotos();
+    getFirstPage();
   }, [params.studentId, params.rabbiId, params.event]);
 
+  // Next pages, fetched as the user scrolls
+  const loadMore = async () => {
+    if (loading || loadingMore || !hasMore) return;
+    const myRequest = requestId.current;
+    setLoadingMore(true);
+    const { data, error } = await buildQuery(photos.length, false);
+    if (myRequest !== requestId.current) return;
+    if (!error) {
+      const rows = (data as Photo[]) || [];
+      setPhotos((prev) => {
+        const seen = new Set(prev.map((p) => p.storage_path));
+        return [...prev, ...rows.filter((r) => !seen.has(r.storage_path))];
+      });
+      setHasMore(rows.length === PAGE_SIZE);
+    }
+    setLoadingMore(false);
+  };
+
   useEffect(() => {
-    if (loading) return;
+    if (loading || !hasMore) return;
     const observer = new IntersectionObserver((entries) => {
-      if (entries[0].isIntersecting && visibleCount < photos.length) {
-        setVisibleCount((prev) => prev + 50);
-      }
-    }, { threshold: 0.1 });
+      if (entries[0].isIntersecting) loadMore();
+    }, { threshold: 0.1, rootMargin: '600px 0px' });
     if (observerRef.current) observer.observe(observerRef.current);
     return () => observer.disconnect();
-  }, [loading, visibleCount, photos.length]);
+  }, [loading, hasMore, loadingMore, photos.length]);
 
   const handleDownload = async (e: React.MouseEvent, photo: Photo) => {
     e.stopPropagation();
@@ -192,7 +234,7 @@ export default function GalleryPage({ searchParams }: Props) {
                 </p>
                 <p className="mt-4 text-white/70 italic text-xs md:text-xl">(He may be hiding in the crowd in some of the photos but he's certainly there 😉)</p>
                 <div className="mt-10 md:mt-16 inline-flex items-center gap-4 bg-white/10 px-6 py-2 rounded-full border border-white/20">
-                  <span className="text-xs md:text-lg font-black">{photos.length} Photos</span>
+                  <span className="text-xs md:text-lg font-black">{totalCount ?? photos.length} Photos</span>
                 </div>
               </div>
             </div>
@@ -200,13 +242,21 @@ export default function GalleryPage({ searchParams }: Props) {
         )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 md:gap-8">
-          {photos.slice(0, visibleCount).map((photo) => (
+          {photos.map((photo) => (
             <div key={photo.storage_path} onClick={() => setSelectedPhoto(photo)} className="group bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden cursor-zoom-in relative">
               <button onClick={(e) => handleDownload(e, photo)} className="absolute top-3 right-3 z-20 bg-white/90 p-2 rounded-full shadow-md md:opacity-0 group-hover:opacity-100 transition-opacity hover:bg-[#C5A059] hover:text-white">
                 <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               </button>
-              <div className="aspect-[4/5] bg-slate-100 overflow-hidden">
-                <img src={`${s3Prefix}${photo.storage_path.split('/').map(s => encodeURIComponent(s)).join('/')}`} alt="" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700" loading="lazy" />
+              <div className="aspect-[4/5] bg-slate-100 overflow-hidden relative">
+                <Image
+                  src={`${s3Prefix}${photo.storage_path.split('/').map(s => encodeURIComponent(s)).join('/')}`}
+                  alt=""
+                  fill
+                  sizes="(min-width: 1280px) 25vw, (min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"
+                  quality={70}
+                  className="object-cover group-hover:scale-105 transition-transform duration-700"
+                  loading="lazy"
+                />
               </div>
               <div className="p-4">
                 <p className="text-[10px] text-[#C5A059] uppercase font-black">{photo.event_name}</p>
@@ -220,7 +270,8 @@ export default function GalleryPage({ searchParams }: Props) {
             </div>
           ))}
         </div>
-        {visibleCount < photos.length && <div ref={observerRef} className="h-20 w-full" />}
+        {hasMore && <div ref={observerRef} className="h-20 w-full" />}
+        {loadingMore && <p className="text-center text-sm text-slate-400 py-6">Loading more photos…</p>}
       </main>
       <footer className="mt-20 py-10 bg-[#003366] text-white/50 text-center text-[8px] md:text-[10px] uppercase tracking-[.4em]">Yeshivat Torat Shraga &bull; {new Date().getFullYear()}</footer>
     </div>
