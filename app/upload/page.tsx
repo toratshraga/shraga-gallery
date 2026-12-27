@@ -13,7 +13,7 @@ interface Item { id: number; file: File; status: Status; error?: string; saved?:
 class SignedOut extends Error {}
 let nextId = 1;
 const AT_ONCE = 3;
-const SIGN_BATCH = 25;
+const GROUP = 10; // photos handed to the phone at a time, so a big selection never overloads it
 
 type Signed = { exists?: boolean; error?: string; url?: string; fields?: Record<string, string> };
 type Prepared = Awaited<ReturnType<typeof preparePhoto>>;
@@ -65,6 +65,24 @@ async function forgetSaved(items: Item[]) {
   await Promise.all(keys.map((k) => cache.delete(k)));
 }
 
+// A big selection goes out as several small groups. Show them as one upload per event.
+function combineJobs(jobs: Job[]): Job[] {
+  const byEvent = new Map<string, Job[]>();
+  jobs.forEach((j) => byEvent.set(j.event, [...(byEvent.get(j.event) ?? []), j]));
+  return [...byEvent.entries()].map(([event, list]) => {
+    const sum = (f: (j: Job) => number) => list.reduce((n, j) => n + f(j), 0);
+    const total = sum((j) => j.total);
+    return {
+      id: event, event, total, already: 0,
+      finished: list.every((j) => j.finished),
+      cancelled: list.every((j) => j.cancelled),
+      failed: sum((j) => j.failed ?? 0),
+      reason: [...new Set(list.flatMap((j) => j.reason ?? []))].join('; ') || undefined,
+      percent: Math.round(sum((j) => j.total * (j.finished ? 100 : j.percent ?? 0)) / Math.max(1, total)),
+    };
+  });
+}
+
 const count = (n: number) => `${n} ${n === 1 ? 'photo' : 'photos'}`;
 
 export default function UploadPage() {
@@ -76,6 +94,7 @@ export default function UploadPage() {
   const [items, setItems] = useState<Item[]>([]);
   const [phase, setPhase] = useState<'idle' | 'preparing' | 'sending'>('idle');
   const [preparedCount, setPreparedCount] = useState(0);
+  const [batchSize, setBatchSize] = useState(1);
   const [jobs, setJobs] = useState<Job[]>([]);
   const busy = phase !== 'idle';
   const [finishedEvent, setFinishedEvent] = useState('');
@@ -174,26 +193,28 @@ export default function UploadPage() {
     const message = (e: unknown) => (e instanceof TypeError ? 'Connection problem.' : (e as Error).message);
     setPhase('preparing');
     setPreparedCount(0);
+    setBatchSize(batch.length);
     setNotice('');
     setFinishedEvent('');
-    setJobs((p) => p.filter((j) => !j.finished));
+    setJobs((p) => (p.every((j) => j.finished) ? [] : p));
     const lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    let sentFromPage = false;
+    let problems = 0;
+    let already = 0;
     try {
-      // 1. Get every photo ready. This is the only part that needs the page open.
-      const ready: { item: Item; prepared: Prepared }[] = [];
-      let problems = 0;
-      await inParallel(batch, async (item) => {
-        mark(item.id, { status: 'working', error: undefined });
-        try { ready.push({ item, prepared: await preparePhoto(item.file) }); }
-        catch { problems++; mark(item.id, { status: 'failed', error: 'This photo could not be read.' }); }
-        setPreparedCount((n) => n + 1);
-      });
-      const uploads: { item: Item; upload: Upload }[] = [];
-      let already = 0;
-      for (let i = 0; i < ready.length; i += SIGN_BATCH) {
-        const part = ready.slice(i, i + SIGN_BATCH);
-        const links = await getUploadLinks(target, part.map(({ item, prepared }) => ({ name: item.file.name, prepared })));
-        part.forEach(({ item, prepared }, n) => {
+      for (let start = 0; start < batch.length; start += GROUP) {
+        // 1. Get a small group ready. This is the only part that needs the page open.
+        const ready: { item: Item; prepared: Prepared }[] = [];
+        await inParallel(batch.slice(start, start + GROUP), async (item) => {
+          mark(item.id, { status: 'working', error: undefined });
+          try { ready.push({ item, prepared: await preparePhoto(item.file) }); }
+          catch { problems++; mark(item.id, { status: 'failed', error: 'This photo could not be read.' }); }
+          setPreparedCount((n) => n + 1);
+        });
+        if (!ready.length) continue;
+        const links = await getUploadLinks(target, ready.map(({ item, prepared }) => ({ name: item.file.name, prepared })));
+        const uploads: { item: Item; upload: Upload }[] = [];
+        ready.forEach(({ item, prepared }, n) => {
           const link = links[n];
           if (link.exists) { already++; mark(item.id, { status: 'already' }); forgetSaved([item]); return; }
           if (!link.url || !link.fields) { problems++; mark(item.id, { status: 'failed', error: link.error }); return; }
@@ -202,24 +223,31 @@ export default function UploadPage() {
           form.append('file', prepared.body, item.file.name);
           uploads.push({ item, upload: { url: link.url, form, size: prepared.body.size, name: item.file.name, body: prepared.body } });
         });
-      }
-      // 2. Hand them to the phone, or send them from here if it cannot take over.
-      if (uploads.length) {
-        if (await startInBackground(uploads.map((u) => u.upload), { event: target, total: uploads.length, already })) {
+        if (!uploads.length) continue;
+        // 2. Hand the group to the phone, or send it from here if the phone cannot take over.
+        const problem = await startInBackground(uploads.map((u) => u.upload), { event: target, total: uploads.length, already: 0 });
+        if (problem === null) {
           await forgetSaved(uploads.map((u) => u.item));
           const handed = new Set(uploads.map((u) => u.item.id));
-          setItems((p) => p.filter((i) => !handed.has(i.id) && i.status !== 'already'));
-          if (!problems) setEvent('');
+          setItems((p) => p.filter((i) => !handed.has(i.id)));
           await refreshJobs();
-          return;
+          continue;
         }
+        sentFromPage = true;
         setPhase('sending');
+        setNotice(`Background uploading is not available, so please keep this page open. (${problem})`);
         await inParallel(uploads, async ({ item, upload: u }) => {
           try { await sendNow(u); mark(item.id, { status: 'done' }); forgetSaved([item]); }
-          catch (e) { mark(item.id, { status: 'failed', error: message(e) }); }
+          catch (e) { problems++; mark(item.id, { status: 'failed', error: message(e) }); }
         });
+        setPhase('preparing');
       }
-      setFinishedEvent(target);
+      if (sentFromPage || already === batch.length) setFinishedEvent(target);
+      else {
+        setItems((p) => p.filter((i) => i.status !== 'already'));
+        if (already) setNotice(`${count(already)} already in ${target}, so ${already === 1 ? 'it was' : 'they were'} skipped.`);
+        if (!problems) setEvent('');
+      }
     } catch (e) {
       setItems((p) => p.map((i) => (i.status === 'working' ? { ...i, status: 'ready' } : i)));
       if (e instanceof SignedOut) { setSignedIn(false); setNotice('Please sign in again. Your photos are still here.'); }
@@ -260,13 +288,14 @@ export default function UploadPage() {
 
         {signedIn && (
           <>
-            {jobs.map((j) => (
+            {combineJobs(jobs).map((j) => (
               <section key={j.id} aria-live="polite" className={`space-y-2 rounded-lg px-4 py-4 ${j.finished && !j.cancelled && !j.failed ? 'bg-emerald-50 text-emerald-950' : j.finished ? 'bg-red-50 text-red-950' : 'bg-blue-50 text-blue-950'}`}>
                 {!j.finished && (
                   <>
                     <p className="font-bold">Uploading {count(j.total)} to {j.event}</p>
                     <progress className="h-3 w-full accent-[#003366]" value={j.percent} max={100} />
-                    <p>You can leave this page, use other apps or lock your phone. Just don’t swipe the app away or restart it, because that stops the upload. Your notifications show when it is done.</p>
+                    {!!j.failed && <p>{j.failed} could not be sent so far. {j.reason && `Reason: ${j.reason}`}</p>}
+                    <p>{busy ? 'Wait until the rest are ready before you leave.' : 'You can leave this page, use other apps or lock your phone.'} Just don’t swipe the app away or restart it, because that stops the upload. Your notifications show when it is done.</p>
                   </>
                 )}
                 {j.finished && j.cancelled && <p className="font-bold">The upload to {j.event} was cancelled.</p>}
@@ -321,8 +350,8 @@ export default function UploadPage() {
 
             {phase === 'preparing' && (
               <section aria-live="polite" className="space-y-2">
-                <progress className="h-3 w-full accent-[#003366]" value={preparedCount} max={todo.length + items.filter((i) => i.status === 'working').length} />
-                <p className="font-bold">Getting your photos ready. Keep this page open for a moment.</p>
+                <progress className="h-3 w-full accent-[#003366]" value={preparedCount} max={batchSize} />
+                <p className="font-bold">Getting photos ready: {preparedCount} of {batchSize}. Keep this page open and your phone unlocked.</p>
               </section>
             )}
 

@@ -15,11 +15,11 @@ async function manager(): Promise<BgManager | null> {
 
 const path = (id: string) => `/upload/job/${id}`;
 
-/** Hands the photos to the phone. Returns false when this browser cannot do it. */
-export async function startInBackground(uploads: Upload[], info: { event: string; total: number; already: number }) {
+/** Hands the photos to the phone. Returns null when it worked, or the reason it did not. */
+export async function startInBackground(uploads: Upload[], info: { event: string; total: number; already: number }): Promise<string | null> {
   const bg = await manager().catch(() => null);
-  if (!bg) return false;
-  const id = `up-${Date.now()}`;
+  if (!bg) return 'not supported by this browser';
+  const id = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const cache = await caches.open('upload-jobs');
   try {
     await cache.put(path(id), new Response(JSON.stringify({ id, ...info })));
@@ -33,11 +33,11 @@ export async function startInBackground(uploads: Upload[], info: { event: string
       icons: [{ src: '/upload-icon-192.png', sizes: '192x192', type: 'image/png' }],
       uploadTotal: uploads.reduce((n, u) => n + u.size, 0),
     });
-    return true;
-  } catch {
+    return null;
+  } catch (e) {
     await cache.delete(path(id));
     await caches.delete(`upload-files-${id}`);
-    return false;
+    return e instanceof Error ? `${e.name}: ${e.message}` : 'unknown';
   }
 }
 
@@ -50,15 +50,17 @@ export async function readJobs(): Promise<Job[]> {
   for (const req of await cache.keys()) {
     const job: Job | undefined = await (await cache.match(req))?.json();
     if (!job) continue;
-    if (job.finished) await cache.delete(req);
-    else {
+    if (!job.finished) {
       const reg = await bg?.get(job.id);
       if (!reg) {
         // Either finishing this second, or lost (for example, site data was cleared).
-        if (Date.now() - Number(job.id.slice(3)) > 24 * 3600 * 1000) { await cache.delete(req); await caches.delete(`upload-files-${job.id}`); continue; }
+        if (Date.now() - Number(job.id.split('-')[1]) > 24 * 3600 * 1000) { await cache.delete(req); await caches.delete(`upload-files-${job.id}`); continue; }
       } else job.percent = reg.uploadTotal ? Math.min(99, Math.round((reg.uploaded / reg.uploadTotal) * 100)) : undefined;
     }
     jobs.push(job);
   }
+  // Groups for one event are reported together, so keep each until the whole event is finished.
+  const active = new Set(jobs.filter((j) => !j.finished).map((j) => j.event));
+  await Promise.all(jobs.filter((j) => j.finished && !active.has(j.event)).map((j) => cache.delete(path(j.id))));
   return jobs;
 }

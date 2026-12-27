@@ -50,7 +50,8 @@ async function finish(event, cancelled) {
     }
   }
   await caches.delete(`upload-files-${reg.id}`);
-  await jobs.put(`/upload/job/${reg.id}`, new Response(JSON.stringify({ ...job, finished: true, cancelled, failed, reason: failed ? `${reg.failureReason || 'unknown'} (${[...statuses].join(', ')})` : undefined })));
+  const { quota = 0, usage = 0 } = (await navigator.storage?.estimate().catch(() => null)) || {};
+  await jobs.put(`/upload/job/${reg.id}`, new Response(JSON.stringify({ ...job, finished: true, cancelled, failed, reason: failed ? `${reg.failureReason || 'unknown'} (${[...statuses].join(', ')}), ${Math.round((quota - usage) / 1048576)} MB free` : undefined })));
   if (!cancelled) {
     const sent = job.total - failed;
     await event.updateUI({
