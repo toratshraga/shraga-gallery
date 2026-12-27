@@ -4,7 +4,7 @@ interface BgManager {
   fetch(id: string, requests: Request[], options: { title: string; icons: { src: string; sizes: string; type: string }[]; uploadTotal: number }): Promise<BgRegistration>;
   get(id: string): Promise<BgRegistration | undefined>;
 }
-export interface Job { id: string; event: string; total: number; already: number; finished?: boolean; cancelled?: boolean; failed?: number; percent?: number }
+export interface Job { id: string; event: string; total: number; already: number; finished?: boolean; cancelled?: boolean; failed?: number; reason?: string; percent?: number }
 export interface Upload { url: string; form: FormData; size: number; name: string; body: Blob }
 
 async function manager(): Promise<BgManager | null> {

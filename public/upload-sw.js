@@ -35,10 +35,12 @@ async function finish(event, cancelled) {
   const job = saved ? await saved.json() : { event: '', total: 0, already: 0 };
   const copies = await caches.open(`upload-files-${reg.id}`);
   let failed = 0;
+  const statuses = new Set();
   for (const record of await reg.matchAll()) {
     const res = await record.responseReady.catch(() => null);
     if (res && res.ok) continue;
     failed++;
+    statuses.add(res ? res.status : 'no answer');
     if (cancelled) continue;
     // Keep the photo so the page can offer to try it again.
     const copy = await copies.match(`/upload/file/${new URL(record.request.url).hash.slice(1)}`);
@@ -48,7 +50,7 @@ async function finish(event, cancelled) {
     }
   }
   await caches.delete(`upload-files-${reg.id}`);
-  await jobs.put(`/upload/job/${reg.id}`, new Response(JSON.stringify({ ...job, finished: true, cancelled, failed })));
+  await jobs.put(`/upload/job/${reg.id}`, new Response(JSON.stringify({ ...job, finished: true, cancelled, failed, reason: failed ? `${reg.failureReason || 'unknown'} (${[...statuses].join(', ')})` : undefined })));
   if (!cancelled) {
     const sent = job.total - failed;
     await event.updateUI({

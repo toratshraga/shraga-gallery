@@ -8,7 +8,7 @@ import { looksLikePhoto, preparePhoto } from '@/lib/preparePhoto';
 import { type Job, type Upload, readJobs, startInBackground } from '@/lib/backgroundUpload';
 
 type Status = 'ready' | 'working' | 'done' | 'already' | 'failed';
-interface Item { id: number; file: File; status: Status; error?: string }
+interface Item { id: number; file: File; status: Status; error?: string; saved?: string }
 
 class SignedOut extends Error {}
 let nextId = 1;
@@ -57,6 +57,14 @@ async function inParallel<T>(list: T[], work: (item: T) => Promise<void>) {
   }));
 }
 
+// Photos saved on this phone stay saved until they are uploaded or cleared, even if the app restarts.
+async function forgetSaved(items: Item[]) {
+  const keys = items.flatMap((i) => i.saved ?? []);
+  if (!keys.length) return;
+  const cache = await caches.open('shared-photos');
+  await Promise.all(keys.map((k) => cache.delete(k)));
+}
+
 const count = (n: number) => `${n} ${n === 1 ? 'photo' : 'photos'}`;
 
 export default function UploadPage() {
@@ -73,7 +81,9 @@ export default function UploadPage() {
   const [finishedEvent, setFinishedEvent] = useState('');
   const folderInput = useRef<HTMLInputElement>(null);
 
-  const addFiles = useCallback((list: File[]) => {
+  const loaded = useRef(new Set<string>());
+
+  const addFiles = useCallback((list: File[], saved?: Map<File, string>) => {
     const photos = list.filter(looksLikePhoto);
     const skipped = list.length - photos.length;
     setNotice(skipped ? `${skipped} ${skipped === 1 ? 'file was' : 'files were'} left out because only photos can be uploaded.` : '');
@@ -82,7 +92,7 @@ export default function UploadPage() {
       const kept = prev.filter((i) => i.status !== 'done' && i.status !== 'already');
       const seen = new Set(kept.map((i) => `${i.file.name}|${i.file.size}|${i.file.lastModified}`));
       const fresh = photos.filter((f) => !seen.has(`${f.name}|${f.size}|${f.lastModified}`));
-      return [...kept, ...fresh.map((file) => ({ id: nextId++, file, status: 'ready' as Status }))];
+      return [...kept, ...fresh.map((file) => ({ id: nextId++, file, status: 'ready' as Status, saved: saved?.get(file) }))];
     });
     const folder = photos[0]?.webkitRelativePath?.split('/')[0];
     if (folder) setEvent((cur) => cur || cleanEventName(folder));
@@ -92,16 +102,18 @@ export default function UploadPage() {
   const loadWaitingPhotos = useCallback(async () => {
     if (!('caches' in window)) return;
     const cache = await caches.open('shared-photos');
-    const files: File[] = [];
+    const files = new Map<File, string>();
     let forEvent = '';
     for (const req of await cache.keys()) {
+      if (loaded.current.has(req.url)) continue;
+      loaded.current.add(req.url);
       const res = await cache.match(req);
-      if (!(await cache.delete(req)) || !res) continue;
+      if (!res) continue;
       const blob = await res.blob();
       forEvent = decodeURIComponent(res.headers.get('X-Event') || '') || forEvent;
-      files.push(new File([blob], decodeURIComponent(res.headers.get('X-Name') || 'photo.jpg'), { type: blob.type, lastModified: files.length }));
+      files.set(new File([blob], decodeURIComponent(res.headers.get('X-Name') || 'photo.jpg'), { type: blob.type, lastModified: loaded.current.size }), req.url);
     }
-    if (files.length) addFiles(files);
+    if (files.size) addFiles([...files.keys()], files);
     if (forEvent) setEvent((cur) => cur || forEvent);
   }, [addFiles]);
 
@@ -183,7 +195,7 @@ export default function UploadPage() {
         const links = await getUploadLinks(target, part.map(({ item, prepared }) => ({ name: item.file.name, prepared })));
         part.forEach(({ item, prepared }, n) => {
           const link = links[n];
-          if (link.exists) { already++; mark(item.id, { status: 'already' }); return; }
+          if (link.exists) { already++; mark(item.id, { status: 'already' }); forgetSaved([item]); return; }
           if (!link.url || !link.fields) { problems++; mark(item.id, { status: 'failed', error: link.error }); return; }
           const form = new FormData();
           Object.entries(link.fields).forEach(([k, v]) => form.append(k, v));
@@ -194,6 +206,7 @@ export default function UploadPage() {
       // 2. Hand them to the phone, or send them from here if it cannot take over.
       if (uploads.length) {
         if (await startInBackground(uploads.map((u) => u.upload), { event: target, total: uploads.length, already })) {
+          await forgetSaved(uploads.map((u) => u.item));
           const handed = new Set(uploads.map((u) => u.item.id));
           setItems((p) => p.filter((i) => !handed.has(i.id) && i.status !== 'already'));
           if (!problems) setEvent('');
@@ -202,7 +215,7 @@ export default function UploadPage() {
         }
         setPhase('sending');
         await inParallel(uploads, async ({ item, upload: u }) => {
-          try { await sendNow(u); mark(item.id, { status: 'done' }); }
+          try { await sendNow(u); mark(item.id, { status: 'done' }); forgetSaved([item]); }
           catch (e) { mark(item.id, { status: 'failed', error: message(e) }); }
         });
       }
@@ -253,11 +266,11 @@ export default function UploadPage() {
                   <>
                     <p className="font-bold">Uploading {count(j.total)} to {j.event}</p>
                     <progress className="h-3 w-full accent-[#003366]" value={j.percent} max={100} />
-                    <p>You can leave this page, use other apps or lock your phone. Your notifications show when it is done.</p>
+                    <p>You can leave this page, use other apps or lock your phone. Just don’t swipe the app away or restart it, because that stops the upload. Your notifications show when it is done.</p>
                   </>
                 )}
                 {j.finished && j.cancelled && <p className="font-bold">The upload to {j.event} was cancelled.</p>}
-                {j.finished && !j.cancelled && !!j.failed && <p className="font-bold">{j.failed} of {count(j.total)} did not upload to {j.event}. Ready below to try again.</p>}
+                {j.finished && !j.cancelled && !!j.failed && <p className="font-bold">{j.failed} of {count(j.total)} did not upload to {j.event}. Ready below to try again.{j.reason && <span className="block text-sm font-normal">Reason: {j.reason}</span>}</p>}
                 {j.finished && !j.cancelled && !j.failed && (
                   <p>
                     <span className="font-bold">{count(j.total)} added to {j.event}.</span> Faces are being matched now, and photos appear in the gallery as they finish.{' '}
@@ -285,7 +298,7 @@ export default function UploadPage() {
               {items.length > 0 && !busy && todo.length > 0 && (
                 <p className="flex items-center justify-between">
                   <span>{todo.length} {todo.length === 1 ? 'photo' : 'photos'} ready</span>
-                  <button type="button" className="py-2 font-bold text-[#003366] underline" onClick={() => { setItems([]); setFinishedEvent(''); }}>Clear</button>
+                  <button type="button" className="py-2 font-bold text-[#003366] underline" onClick={() => { forgetSaved(items); setItems([]); setFinishedEvent(''); }}>Clear</button>
                 </p>
               )}
             </section>
