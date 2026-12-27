@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { supabase } from '@/lib/supabase';
 import { cleanEventName } from '@/lib/eventName';
 import { looksLikePhoto, preparePhoto } from '@/lib/preparePhoto';
+import { type Job, type Upload, readJobs, startInBackground } from '@/lib/backgroundUpload';
 
 type Status = 'ready' | 'working' | 'done' | 'already' | 'failed';
 interface Item { id: number; file: File; status: Status; error?: string }
@@ -12,29 +13,51 @@ interface Item { id: number; file: File; status: Status; error?: string }
 class SignedOut extends Error {}
 let nextId = 1;
 const AT_ONCE = 3;
+const SIGN_BATCH = 25;
 
-async function sendPhoto(file: File, event: string): Promise<'done' | 'already'> {
-  const { body, type, hash } = await preparePhoto(file);
+type Signed = { exists?: boolean; error?: string; url?: string; fields?: Record<string, string> };
+type Prepared = Awaited<ReturnType<typeof preparePhoto>>;
+
+async function getUploadLinks(event: string, photos: { name: string; prepared: Prepared }[]): Promise<Signed[]> {
   for (let attempt = 1; ; attempt++) {
     try {
-      const signed = await fetch('/api/upload/sign', {
+      const res = await fetch('/api/upload/sign', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ event, name: file.name, type, size: body.size, hash }),
+        body: JSON.stringify({ event, photos: photos.map(({ name, prepared: p }) => ({ name, type: p.type, size: p.body.size, hash: p.hash })) }),
       });
-      if (signed.status === 401) throw new SignedOut();
-      const data = await signed.json();
-      if (!signed.ok) throw new Error(data.error);
-      const put = await fetch(data.url, { method: 'PUT', body, headers: { 'Content-Type': type, 'If-None-Match': '*' } });
-      if (put.status === 412) return 'already';
-      if (!put.ok) throw new Error(`Photo storage refused this photo (${put.status}).`);
-      return 'done';
+      if (res.status === 401) throw new SignedOut();
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      return data.results;
     } catch (e) {
       if (e instanceof SignedOut || attempt === 3) throw e;
       await new Promise((r) => setTimeout(r, attempt * 1500));
     }
   }
 }
+
+async function sendNow({ url, form }: Upload) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(url, { method: 'POST', body: form });
+      if (!res.ok) throw new Error(`Photo storage refused this photo (${res.status}).`);
+      return;
+    } catch (e) {
+      if (attempt === 3) throw e;
+      await new Promise((r) => setTimeout(r, attempt * 1500));
+    }
+  }
+}
+
+async function inParallel<T>(list: T[], work: (item: T) => Promise<void>) {
+  const queue = [...list];
+  await Promise.all(Array.from({ length: AT_ONCE }, async () => {
+    for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item);
+  }));
+}
+
+const count = (n: number) => `${n} ${n === 1 ? 'photo' : 'photos'}`;
 
 export default function UploadPage() {
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
@@ -43,7 +66,10 @@ export default function UploadPage() {
   const [events, setEvents] = useState<string[]>([]);
   const [event, setEvent] = useState('');
   const [items, setItems] = useState<Item[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<'idle' | 'preparing' | 'sending'>('idle');
+  const [preparedCount, setPreparedCount] = useState(0);
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const busy = phase !== 'idle';
   const [finishedEvent, setFinishedEvent] = useState('');
   const folderInput = useRef<HTMLInputElement>(null);
 
@@ -62,6 +88,28 @@ export default function UploadPage() {
     if (folder) setEvent((cur) => cur || cleanEventName(folder));
   }, []);
 
+  // Photos from the phone's Share button, and any that a background upload could not send
+  const loadWaitingPhotos = useCallback(async () => {
+    if (!('caches' in window)) return;
+    const cache = await caches.open('shared-photos');
+    const files: File[] = [];
+    let forEvent = '';
+    for (const req of await cache.keys()) {
+      const res = await cache.match(req);
+      if (!(await cache.delete(req)) || !res) continue;
+      const blob = await res.blob();
+      forEvent = decodeURIComponent(res.headers.get('X-Event') || '') || forEvent;
+      files.push(new File([blob], decodeURIComponent(res.headers.get('X-Name') || 'photo.jpg'), { type: blob.type, lastModified: files.length }));
+    }
+    if (files.length) addFiles(files);
+    if (forEvent) setEvent((cur) => cur || forEvent);
+  }, [addFiles]);
+
+  const refreshJobs = useCallback(async () => {
+    const latest = await readJobs().catch(() => [] as Job[]);
+    setJobs((prev) => [...prev.filter((j) => j.finished && !latest.some((l) => l.id === j.id)), ...latest]);
+  }, []);
+
   useEffect(() => {
     fetch('/api/upload/login').then((r) => r.json()).then((d) => setSignedIn(!!d.signedIn)).catch(() => setSignedIn(false));
     supabase.from('unique_event_names').select('event_name').then(({ data }) => {
@@ -69,23 +117,17 @@ export default function UploadPage() {
     });
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('/upload-sw.js', { scope: '/upload' }).catch(() => {});
 
-    // Photos that arrived through the phone's Share button
-    (async () => {
-      if (!('caches' in window)) return;
-      if (new URLSearchParams(location.search).get('shared') === 'failed') setNotice('The shared photos did not come through. Please choose them here instead.');
-      const cache = await caches.open('shared-photos');
-      const files: File[] = [];
-      for (const req of await cache.keys()) {
-        const res = await cache.match(req);
-        await cache.delete(req);
-        if (!res) continue;
-        const blob = await res.blob();
-        files.push(new File([blob], decodeURIComponent(res.headers.get('X-Name') || 'photo.jpg'), { type: blob.type, lastModified: files.length }));
-      }
-      if (files.length) addFiles(files);
-      if (location.search) history.replaceState(null, '', '/upload');
-    })();
-  }, [addFiles]);
+    if ('caches' in window && new URLSearchParams(location.search).get('shared') === 'failed') {
+      setNotice('The shared photos did not come through. Please choose them here instead.');
+    }
+    if (location.search) history.replaceState(null, '', '/upload');
+
+    const refresh = () => { loadWaitingPhotos(); refreshJobs(); };
+    refresh();
+    const timer = setInterval(refreshJobs, 2000);
+    navigator.serviceWorker?.addEventListener('message', refresh);
+    return () => { clearInterval(timer); navigator.serviceWorker?.removeEventListener('message', refresh); };
+  }, [loadWaitingPhotos, refreshJobs]);
 
   useEffect(() => {
     if (!busy) return;
@@ -114,29 +156,65 @@ export default function UploadPage() {
   const failed = items.filter((i) => i.status === 'failed');
 
   async function upload() {
-    const queue = [...todo];
+    const batch = [...todo];
     const target = eventName;
     const mark = (id: number, patch: Partial<Item>) => setItems((p) => p.map((i) => (i.id === id ? { ...i, ...patch } : i)));
-    setBusy(true);
+    const message = (e: unknown) => (e instanceof TypeError ? 'Connection problem.' : (e as Error).message);
+    setPhase('preparing');
+    setPreparedCount(0);
     setNotice('');
     setFinishedEvent('');
+    setJobs((p) => p.filter((j) => !j.finished));
     const lock = await navigator.wakeLock?.request('screen').catch(() => null);
-    let signedOut = false;
-    await Promise.all(Array.from({ length: AT_ONCE }, async () => {
-      for (let item = queue.shift(); item && !signedOut; item = queue.shift()) {
+    try {
+      // 1. Get every photo ready. This is the only part that needs the page open.
+      const ready: { item: Item; prepared: Prepared }[] = [];
+      let problems = 0;
+      await inParallel(batch, async (item) => {
         mark(item.id, { status: 'working', error: undefined });
-        try {
-          mark(item.id, { status: await sendPhoto(item.file, target) });
-        } catch (e) {
-          if (e instanceof SignedOut) { signedOut = true; mark(item.id, { status: 'ready' }); }
-          else mark(item.id, { status: 'failed', error: e instanceof TypeError ? 'Connection problem.' : (e as Error).message });
-        }
+        try { ready.push({ item, prepared: await preparePhoto(item.file) }); }
+        catch { problems++; mark(item.id, { status: 'failed', error: 'This photo could not be read.' }); }
+        setPreparedCount((n) => n + 1);
+      });
+      const uploads: { item: Item; upload: Upload }[] = [];
+      let already = 0;
+      for (let i = 0; i < ready.length; i += SIGN_BATCH) {
+        const part = ready.slice(i, i + SIGN_BATCH);
+        const links = await getUploadLinks(target, part.map(({ item, prepared }) => ({ name: item.file.name, prepared })));
+        part.forEach(({ item, prepared }, n) => {
+          const link = links[n];
+          if (link.exists) { already++; mark(item.id, { status: 'already' }); return; }
+          if (!link.url || !link.fields) { problems++; mark(item.id, { status: 'failed', error: link.error }); return; }
+          const form = new FormData();
+          Object.entries(link.fields).forEach(([k, v]) => form.append(k, v));
+          form.append('file', prepared.body, item.file.name);
+          uploads.push({ item, upload: { url: link.url, form, size: prepared.body.size, name: item.file.name, body: prepared.body } });
+        });
       }
-    }));
-    await lock?.release().catch(() => {});
-    setBusy(false);
-    if (signedOut) { setSignedIn(false); setNotice('Please sign in again. Your photos are still here.'); }
-    else setFinishedEvent(target);
+      // 2. Hand them to the phone, or send them from here if it cannot take over.
+      if (uploads.length) {
+        if (await startInBackground(uploads.map((u) => u.upload), { event: target, total: uploads.length, already })) {
+          const handed = new Set(uploads.map((u) => u.item.id));
+          setItems((p) => p.filter((i) => !handed.has(i.id) && i.status !== 'already'));
+          if (!problems) setEvent('');
+          await refreshJobs();
+          return;
+        }
+        setPhase('sending');
+        await inParallel(uploads, async ({ item, upload: u }) => {
+          try { await sendNow(u); mark(item.id, { status: 'done' }); }
+          catch (e) { mark(item.id, { status: 'failed', error: message(e) }); }
+        });
+      }
+      setFinishedEvent(target);
+    } catch (e) {
+      setItems((p) => p.map((i) => (i.status === 'working' ? { ...i, status: 'ready' } : i)));
+      if (e instanceof SignedOut) { setSignedIn(false); setNotice('Please sign in again. Your photos are still here.'); }
+      else setNotice(`${message(e)} Your photos are still here, so you can try again.`);
+    } finally {
+      await lock?.release().catch(() => {});
+      setPhase('idle');
+    }
   }
 
   const button = 'block w-full rounded-lg px-4 py-4 text-center text-base font-bold cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#003366] focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[#003366]';
@@ -169,6 +247,27 @@ export default function UploadPage() {
 
         {signedIn && (
           <>
+            {jobs.map((j) => (
+              <section key={j.id} aria-live="polite" className={`space-y-2 rounded-lg px-4 py-4 ${j.finished && !j.cancelled && !j.failed ? 'bg-emerald-50 text-emerald-950' : j.finished ? 'bg-red-50 text-red-950' : 'bg-blue-50 text-blue-950'}`}>
+                {!j.finished && (
+                  <>
+                    <p className="font-bold">Uploading {count(j.total)} to {j.event}</p>
+                    <progress className="h-3 w-full accent-[#003366]" value={j.percent} max={100} />
+                    <p>You can leave this page, use other apps or lock your phone. Your notifications show when it is done.</p>
+                  </>
+                )}
+                {j.finished && j.cancelled && <p className="font-bold">The upload to {j.event} was cancelled.</p>}
+                {j.finished && !j.cancelled && !!j.failed && <p className="font-bold">{j.failed} of {count(j.total)} did not upload to {j.event}. Ready below to try again.</p>}
+                {j.finished && !j.cancelled && !j.failed && (
+                  <p>
+                    <span className="font-bold">{count(j.total)} added to {j.event}.</span> Faces are being matched now, and photos appear in the gallery as they finish.{' '}
+                    <a className="font-bold underline" href={`/?event=${encodeURIComponent(j.event)}`}>Open {j.event}</a>
+                  </p>
+                )}
+                {!!j.already && <p className="text-sm">{j.already} more {j.already === 1 ? 'was' : 'were'} already in this event.</p>}
+              </section>
+            ))}
+
             <section className="space-y-3">
               <h2 className="text-lg font-bold text-[#003366]">Photos</h2>
               <div className="grid grid-cols-2 gap-3">
@@ -207,7 +306,14 @@ export default function UploadPage() {
               )}
             </section>
 
-            {(busy || finishedEvent) && items.length > 0 && (
+            {phase === 'preparing' && (
+              <section aria-live="polite" className="space-y-2">
+                <progress className="h-3 w-full accent-[#003366]" value={preparedCount} max={todo.length + items.filter((i) => i.status === 'working').length} />
+                <p className="font-bold">Getting your photos ready. Keep this page open for a moment.</p>
+              </section>
+            )}
+
+            {(phase === 'sending' || finishedEvent) && items.length > 0 && (
               <section aria-live="polite" className="space-y-2">
                 <progress className="h-3 w-full accent-[#003366]" value={sent + (busy ? 0 : failed.length)} max={items.length} />
                 <p className="font-bold">{sent} of {items.length} uploaded</p>
@@ -233,7 +339,7 @@ export default function UploadPage() {
               </p>
             ) : (
               <button type="button" onClick={upload} disabled={busy || !todo.length || !eventName} className={`${button} bg-[#003366] text-white`}>
-                {busy ? 'Uploading…' : finishedEvent && failed.length ? `Try ${todo.length} again` : todo.length ? `Upload ${todo.length} ${todo.length === 1 ? 'photo' : 'photos'}` : 'Upload'}
+                {phase === 'preparing' ? 'Getting ready…' : busy ? 'Uploading…' : finishedEvent && failed.length ? `Try ${todo.length} again` : todo.length ? `Upload ${todo.length} ${todo.length === 1 ? 'photo' : 'photos'}` : 'Upload'}
               </button>
             )}
           </>
